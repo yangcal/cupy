@@ -24,8 +24,7 @@ Fallback policy
 ---------------
 For known gaps including the following, execution falls back silently to
 CuPy's native path:
-- Resizing (n / s specified)
-- Misaligned R2C inputs
+- C2R resizing (n / s specified)
 - R2C/C2R over more than 3 axes, or length-1 C2R last axis
 - Invalid or repeated axes
 - Multi-GPU execution, cuFFT callback managers, or active explicit plans
@@ -230,13 +229,13 @@ def _cuda_execution(device_id):
 @lru_cache(maxsize=512)
 def _create_key_from_metadata(
         operand_shape, operand_strides, operand_dtype, operand_device_id,
-        axes, fft_type, execution_device_id, overwrite):
+        axes, fft_type, execution_device_id, overwrite, aligned=True):
     """Return ``(key, dtype, permutation, axes, options, copied)`` for an
     operand.
 
-    Promoted, cross-device, or non-positive-stride operands, and layouts
-    nvmath rejects, are copied C-contiguous as ``transpose(permutation)`` to
-    the execution device, with the FFT axes innermost; ``permutation`` is
+    Promoted, cross-device, misaligned, or non-positive-stride operands, and
+    rejected layouts are copied C-contiguous as ``transpose(permutation)``
+    to the execution device, with the FFT axes innermost; ``permutation`` is
     None when no transpose is needed. C2C runs in place on copies, and on
     operands that ``overwrite`` allows to be overwritten.
 
@@ -247,7 +246,7 @@ def _create_key_from_metadata(
     try:
         return _create_key_from_metadata_uncached(
             operand_shape, operand_strides, operand_dtype, operand_device_id,
-            axes, fft_type, execution_device_id, overwrite)
+            axes, fft_type, execution_device_id, overwrite, aligned)
     except Exception as e:
         _warn_fallback(
             f'nvmath-python rejected this FFT, so it will run on CuPy native '
@@ -273,15 +272,15 @@ def _warn_fallback(message):
 
 def _create_key_from_metadata_uncached(
         operand_shape, operand_strides, operand_dtype, operand_device_id,
-        axes, fft_type, execution_device_id, overwrite):
+        axes, fft_type, execution_device_id, overwrite, aligned=True):
     """Build an nvmath metadata key and any copy permutation needed.
 
     Three paths are possible:
-    1. Direct: same dtype, same device, positive strides on non-unit axes,
+    1. Direct: same dtype, same device, aligned, positive non-unit strides,
        and accepted by nvmath (copied=False, permutation=None).
     2. Layout-rejected copy: nvmath raises UnsupportedLayoutError with the
        (permutation, axes) needed for a C-contiguous copy.
-    3. Mandatory copy: dtype promotion, cross-device operand, or a
+    3. Mandatory copy: promotion, cross-device input, misalignment, or a
        non-positive stride requires a copy anyway, so we pick a cuFFT-friendly
        permutation up front and do the transpose and cast in one copy.
 
@@ -298,6 +297,7 @@ def _create_key_from_metadata_uncached(
         input_dtype == operand_dtype
         and operand_device_id == execution_device_id
         and not nonpositive_stride
+        and aligned
     )
     if can_use_directly:
         # Try passing the operand directly to nvmath without copying.
@@ -392,10 +392,10 @@ def _try_use_nvmath(
     ``overwrite_operand`` lets C2C run in place on ``operand``; only private
     intermediates may set it.
 
-    Shape changes, misaligned real inputs, multi-GPU execution, callbacks,
-    explicit plans and CUDA stream capture fall back silently. Anything nvmath
-    rejects while building or planning also falls back, but warns, since which
-    operands, dtypes and layouts nvmath accepts is nvmath's to decide and
+    C2R shape changes, multi-GPU execution, callbacks, explicit plans and CUDA
+    stream capture fall back silently. Anything nvmath rejects while building
+    or planning also falls back, but warns, since nvmath decides which
+    operands, dtypes and layouts it accepts, and that behavior
     changes between versions. Failures once the plan is live propagate instead:
     see the comments on those blocks.
 
@@ -411,8 +411,8 @@ def _try_use_nvmath(
     if operand.size == 0:
         # Empty arrays are handled on CuPy's native path.
         return None
-    if requested_shape is not None:
-        # Keep CuPy's existing padding and truncation behavior for now.
+    if requested_shape is not None and fft_type == 'C2R':
+        # Explicit C2R output lengths also require parity-aware planning.
         return None
     if config.devices is not None:
         # CuPy's configured multi-GPU execution remains on the native path.
@@ -438,20 +438,18 @@ def _try_use_nvmath(
     # Save raw axes before normalization: _compat_caster distinguishes
     # explicit 1-axis calls (e.g. irfft) from axes=None on a 1-D array.
     original_axes = axes
+    if requested_shape is not None and axes is None:
+        axes = tuple(range(-len(requested_shape), 0))
     axes = _normalize_axes(operand.ndim, axes)
     if axes is None:
+        return None
+    if requested_shape is not None and len(requested_shape) != len(axes):
         return None
     if not axes:
         # Empty axes is a no-op for C2C; let native CuPy raise for R2C/C2R.
         return operand if fft_type == 'C2C' else None
-    if len(axes) > 3:
-        # nvmath-python supports at most 3 axes per plan; split larger C2C
-        # FFTs into chunks of up to 3 axes and fall back for R2C/C2R.
-        if fft_type == 'C2C':
-            return _execute_in_chunks(operand, axes, norm, fft_direction)
-        else:
-            # TODO: support chunked execution for R2C/C2R over >3 axes.
-            return None
+    if len(axes) > 3 and fft_type != 'C2C':
+        return None
 
     if fft_type == 'C2R':
         if operand.shape[axes[-1]] <= 1:
@@ -470,13 +468,25 @@ def _try_use_nvmath(
             f'Invalid norm value {norm}, should be "backward", "ortho", '
             'or "forward".')
 
+    if requested_shape is not None:
+        try:
+            shape = tuple(None if n is None else operator.index(n)
+                          for n in requested_shape)
+        except TypeError:
+            return None
+        if any(n is not None and n < 1 for n in shape):
+            return None
+        operand = _fft._cook_shape(operand, shape, axes, fft_type)
+    if len(axes) > 3:
+        return _execute_in_chunks(operand, axes, norm, fft_direction)
+
     try:
         direction = _DIRECTIONS[fft_direction]
     except KeyError:
         raise ValueError(
             f'Unsupported FFT direction: {fft_direction!r}') from None
 
-    # Compute divisor from the original shape/axes before section 4 may rebind
+    # Compute divisor from the resized shape/axes before section 4 may rebind
     # axes to post-permutation indices.
     scaling = _Scaling.from_norm(norm, fft_direction)
     divisor = scaling.get_normalization_divisor(fft_type, operand.shape, axes)
@@ -485,22 +495,17 @@ def _try_use_nvmath(
 
     # Execute on the current device, as CuPy's other functions do.
     execution_device_id = cupy.cuda.runtime.getDevice()
+    # cuFFT R2C requires alignment to the complex element size.
+    aligned = (fft_type != 'R2C'
+               or operand.data.ptr % (2 * operand.itemsize) == 0)
     result = _create_key_from_metadata(
         operand.shape, operand.strides, operand.dtype,
         operand.data.device_id, axes, fft_type, execution_device_id,
-        overwrite_operand)
+        overwrite_operand, aligned)
     if result is None:
         # Rejected by nvmath (already warned); fall back to native CuPy.
         return None
     nvmath_key, dtype, permutation, axes, options, copied = result
-    # cuFFT R2C requires alignment to the complex element size (2 * itemsize):
-    # 8 bytes for float32, 16 bytes for float64. Checked here because any copy
-    # planned above will already be aligned.
-    if (fft_type == 'R2C' and not copied
-            and operand.data.ptr % (2 * operand.itemsize)):
-        # Native CuPy copies misaligned real inputs before execution;
-        # nvmath does not.
-        return None
     cache = get_plan_cache()
     # Skip LTO callback fusion when the plan cache is disabled: cuFFT's
     # nvJitLink overhead far exceeds a single post-execution scaling pass,

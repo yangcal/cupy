@@ -442,6 +442,78 @@ class TestNvmathNormalization:
         tol = 1e-4 if out.dtype in (cupy.complex64, cupy.float32) else 1e-10
         testing.assert_allclose(out, expected, rtol=tol, atol=tol)
         testing.assert_array_equal(a, before)
+        return out
+
+    @pytest.mark.parametrize('dtype', [cupy.float32, cupy.float64])
+    @pytest.mark.parametrize('axes', [(1,), (1, 0)])
+    @pytest.mark.parametrize('resize', [False, True])
+    def test_misaligned_real_input(self, dtype, axes, resize):
+        storage = testing.shaped_random((34,), cupy, dtype)
+        aligned = storage[:32].reshape(4, 8)
+        misaligned = storage[1:33].reshape(4, 8)
+        assert misaligned.data.ptr % (2 * misaligned.itemsize)
+        kwargs = {'axes': axes}
+        if resize:
+            kwargs['s'] = tuple(misaligned.shape[axis] - 1 for axis in axes)
+        for a in (aligned, misaligned, misaligned, aligned):
+            self._check_operand('rfftn', a, kwargs, 'ortho')
+        plans = self._cached_plans()
+        assert plans
+        assert all(isinstance(plan, self.adapter.CachedFFT) for plan in plans)
+
+    @pytest.mark.parametrize('name,shape,dtype,kwargs', [
+        # C2C padding and truncation, including a NumPy integer length.
+        ('fft', (4, 8), cupy.complex64, {'n': 12}),
+        ('ifft', (4, 8), cupy.complex128, {'n': 5}),
+        ('rfft', (4, 8), cupy.float64, {'n': np.int64(9)}),
+        # Permuted axes, dtype promotion, a None extent, and negative axes.
+        ('ifft2', (4, 8), cupy.complex128,
+         {'s': (10, 3), 'axes': (1, 0)}),
+        ('rfftn', (2, 4, 8), cupy.float16, {'s': (3, 10)}),
+        ('rfftn', (2, 4, 8), cupy.float32,
+         {'s': (None, 10), 'axes': (1, 2)}),
+        ('fftn', (2, 4, 8), cupy.complex64,
+         {'s': (10, 3), 'axes': (-1, 0)}),
+        # C2C resize combined with >3-axis chunked execution.
+        ('fftn', (2, 3, 4, 5), cupy.complex64, {'s': (3, 2, 5, 4)}),
+    ])
+    @pytest.mark.parametrize('layout', ['C', 'F', 'reversed'])
+    @pytest.mark.filterwarnings(
+        'ignore:`axes` should not be `None`:DeprecationWarning')
+    @pytest.mark.filterwarnings(
+        'ignore:Passing an array containing `None`:DeprecationWarning')
+    def test_resized_transforms(self, name, shape, dtype, kwargs, layout):
+        a = testing.shaped_random(shape, cupy, dtype)
+        if layout == 'F':
+            a = cupy.asfortranarray(a)
+        elif layout == 'reversed':
+            a = a[..., ::-1]
+        kind = 'R2C' if name.startswith('rfft') else 'C2C'
+        input_dtype = np.dtype(cupy.fft._fft._output_dtype(a.dtype, kind))
+        expected_dtype = self.adapter._get_result_dtype(input_dtype, kind)
+        for norm in (None, 'ortho', 'forward', None, 'ortho', 'forward'):
+            out = self._check_operand(name, a, kwargs, norm)
+            assert out.dtype == expected_dtype
+        plans = self._cached_plans()
+        assert plans
+        assert all(isinstance(plan, self.adapter.CachedFFT) for plan in plans)
+
+    @pytest.mark.parametrize('shape,axes,kind', [
+        ((8,), (0, 1), 'C2C'),       # len(s) != len(axes)
+        ((0,), (1,), 'R2C'),         # non-positive length
+        ((1.5,), (1,), 'C2C'),       # non-integer length
+        ((4, 8), (0, -2), 'C2C'),    # repeated axis
+        ((8,), (2,), 'C2C'),         # axis out of range
+        ((2, 4, 8), None, 'C2C'),    # more lengths than dimensions
+        ((8,), (1,), 'C2R'),         # explicit-size C2R stays native
+    ])
+    def test_unsupported_resizing_falls_back(self, shape, axes, kind):
+        a = cupy.empty((4, 8), dtype=cupy.complex64)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            assert self.adapter._try_use_nvmath(
+                a, shape, axes, None,
+                fft_type=kind, fft_direction='forward') is None
 
     def test_numpy_integer_axis(self):
         self._check(

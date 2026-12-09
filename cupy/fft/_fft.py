@@ -726,7 +726,8 @@ def fft(a, n=None, axis=-1, norm=None):
     """
     if _is_cuda_python_build and config.use_nvmath:
         out = _get_nvmath_dispatcher()(
-            a, n, (axis,), norm, fft_type='C2C', fft_direction='forward')
+            a, None if n is None else (n,), (axis,), norm,
+            fft_type='C2C', fft_direction='forward')
         if out is not None:
             return out
     cufft = cupy.cuda.cufft  # lazy import
@@ -755,7 +756,8 @@ def ifft(a, n=None, axis=-1, norm=None):
     """
     if _is_cuda_python_build and config.use_nvmath:
         out = _get_nvmath_dispatcher()(
-            a, n, (axis,), norm, fft_type='C2C', fft_direction='inverse')
+            a, None if n is None else (n,), (axis,), norm,
+            fft_type='C2C', fft_direction='inverse')
         if out is not None:
             return out
     cufft = cupy.cuda.cufft  # lazy import
@@ -909,7 +911,8 @@ def rfft(a, n=None, axis=-1, norm=None):
     """
     if _is_cuda_python_build and config.use_nvmath:
         out = _get_nvmath_dispatcher()(
-            a, n, (axis,), norm, fft_type='R2C', fft_direction='forward')
+            a, None if n is None else (n,), (axis,), norm,
+            fft_type='R2C', fft_direction='forward')
         if out is not None:
             return out
     cufft = cupy.cuda.cufft  # lazy import
@@ -942,7 +945,8 @@ def irfft(a, n=None, axis=-1, norm=None):
     """
     if _is_cuda_python_build and config.use_nvmath:
         out = _get_nvmath_dispatcher()(
-            a, n, (axis,), norm, fft_type='C2R', fft_direction='inverse')
+            a, None if n is None else (n,), (axis,), norm,
+            fft_type='C2R', fft_direction='inverse')
         if out is not None:
             return out
     cufft = cupy.cuda.cufft  # lazy import
